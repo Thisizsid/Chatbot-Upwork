@@ -1,253 +1,312 @@
-import streamlit as st
 import os
+import tempfile
+import hashlib
+import streamlit as st
+from pypdf import PdfReader
+from openai import OpenAI
+import numpy as np
 from dotenv import load_dotenv
-
-from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from langchain_pinecone import PineconeVectorStore
-
-from langchain_community.chat_message_histories import ChatMessageHistory
-from langchain_community.document_loaders import PyPDFLoader
-from langchain_core.chat_history import BaseChatMessageHistory
-from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
-from langchain_core.runnables.history import RunnableWithMessageHistory
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain.chains import create_retrieval_chain
-from langchain.chains.combine_documents import create_stuff_documents_chain
-from langchain.chains.history_aware_retriever import create_history_aware_retriever
 
 load_dotenv()
 
-st.set_page_config(page_title="PDF RAG Chat", page_icon="📄", layout="centered")
-st.title("📄 PDF Chat with OpenAI + Pinecone")
-st.caption("Upload PDFs → Ask questions. Knowledge stored in Pinecone index 'chatwithpdf'")
-
-# ── Check required environment variables ───────────────────────────────
-openai_api_key = os.getenv("OPENAI_API_KEY")
-pinecone_api_key = os.getenv("PINECONE_API_KEY")
-
-if not openai_api_key:
-    st.error("❌ OPENAI_API_KEY not found in environment / Streamlit secrets")
-    st.stop()
-
-if not pinecone_api_key:
-    st.error("❌ PINECONE_API_KEY not found in environment / Streamlit secrets")
-    st.stop()
-
-
-@st.cache_resource(show_spinner="Loading embedding model...")
-def get_embeddings():
-    return OpenAIEmbeddings(model="text-embedding-3-small")
-
-
-embeddings = get_embeddings()
-
-llm = ChatOpenAI(
-    model="gpt-4o-mini",
-    temperature=0.0,
-    api_key=openai_api_key,
-    streaming=True,
+# ─────────────────────────────────────────────
+#  Page config  (centered layout like reference)
+# ─────────────────────────────────────────────
+st.set_page_config(
+    page_title="PDF RAG Chat",
+    page_icon="📄",
+    layout="centered",
 )
 
-# ── Session state ────────────────────────────────────────────────────────
-if "vectorstore" not in st.session_state:
-    st.session_state.vectorstore = None
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-if "store" not in st.session_state:
-    st.session_state.store = {}
+st.title("📄Chatbot")
+st.caption("Upload PDFs → Ask questions. Knowledge stored in memory.")
 
-session_id = st.text_input("Session ID (for conversation memory)", value="default_session")
+# ─────────────────────────────────────────────
+#  Session state initialisation
+# ─────────────────────────────────────────────
+if "chunks"      not in st.session_state: st.session_state.chunks      = []
+if "embeddings"  not in st.session_state: st.session_state.embeddings  = []
+if "messages"    not in st.session_state: st.session_state.messages    = []
+if "processed"   not in st.session_state: st.session_state.processed   = {}
 
-# ── Sidebar ──────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────
+#  API key — loaded from .env
+# ─────────────────────────────────────────────
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    st.error("❌ OPENAI_API_KEY not found. Add it to your .env file and restart.")
+    st.stop()
+
+# ─────────────────────────────────────────────
+#  Helper utilities
+# ─────────────────────────────────────────────
+def get_client() -> OpenAI:
+    return OpenAI(api_key=OPENAI_API_KEY)
+
+
+def cosine_similarity(a: list[float], b: list[float]) -> float:
+    a, b = np.array(a), np.array(b)
+    norm = np.linalg.norm(a) * np.linalg.norm(b)
+    return float(np.dot(a, b) / norm) if norm else 0.0
+
+
+def file_hash(data: bytes) -> str:
+    return hashlib.md5(data).hexdigest()
+
+
+# ─────────────────────────────────────────────
+#  PDF processing  (unchanged)
+# ─────────────────────────────────────────────
+def extract_text_from_pdf(file_bytes: bytes) -> list[dict]:
+    pages = []
+    with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+        tmp.write(file_bytes)
+        tmp_path = tmp.name
+    try:
+        reader = PdfReader(tmp_path)
+        for i, page in enumerate(reader.pages):
+            text = page.extract_text() or ""
+            if text.strip():
+                pages.append({"page": i + 1, "text": text.strip()})
+    finally:
+        os.unlink(tmp_path)
+    return pages
+
+
+def chunk_text(pages: list[dict], chunk_size: int = 800, overlap: int = 150) -> list[dict]:
+    chunks = []
+    for page in pages:
+        words = page["text"].split()
+        start = 0
+        while start < len(words):
+            end = min(start + chunk_size, len(words))
+            chunks.append({
+                "text":     " ".join(words[start:end]),
+                "page":     page["page"],
+                "chunk_id": len(chunks),
+            })
+            if end == len(words):
+                break
+            start += chunk_size - overlap
+    return chunks
+
+
+# ─────────────────────────────────────────────
+#  Embeddings  (unchanged)
+# ─────────────────────────────────────────────
+def embed_texts(texts: list[str], model: str = "text-embedding-3-small") -> list[list[float]]:
+    client = get_client()
+    batch_size = 100
+    all_embeddings = []
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i : i + batch_size]
+        response = client.embeddings.create(input=batch, model=model)
+        all_embeddings.extend([item.embedding for item in response.data])
+    return all_embeddings
+
+
+def embed_query(query: str, model: str = "text-embedding-3-small") -> list[float]:
+    client = get_client()
+    response = client.embeddings.create(input=[query], model=model)
+    return response.data[0].embedding
+
+
+# ─────────────────────────────────────────────
+#  Retrieval  (unchanged)
+# ─────────────────────────────────────────────
+def retrieve(query: str, top_k: int = 5) -> list[dict]:
+    if not st.session_state.embeddings:
+        return []
+    query_vec = embed_query(query)
+    scored = [
+        (cosine_similarity(query_vec, emb), chunk)
+        for emb, chunk in zip(st.session_state.embeddings, st.session_state.chunks)
+    ]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [chunk for _, chunk in scored[:top_k]]
+
+
+# ─────────────────────────────────────────────
+#  Generation  (unchanged)
+# ─────────────────────────────────────────────
+def build_prompt(query: str, context_chunks: list[dict]) -> str:
+    context = "\n\n---\n\n".join(
+        f"[Page {c['page']} | File: {c.get('filename', 'unknown')}]\n{c['text']}"
+        for c in context_chunks
+    )
+    return f"""You are a helpful assistant that answers questions based strictly on the provided context from PDF documents.
+
+CONTEXT:
+{context}
+
+QUESTION:
+{query}
+
+INSTRUCTIONS:
+- Answer based only on the context above.
+- If the answer is not in the context, say "I couldn't find this information in the uploaded documents."
+- Cite the page number(s) you used, e.g. (Page 3).
+- Be concise yet thorough.
+
+ANSWER:"""
+
+
+def generate_answer(query: str, context_chunks: list[dict], model: str = "gpt-4o-mini") -> str:
+    client = get_client()
+    prompt = build_prompt(query, context_chunks)
+    history_msgs = []
+    for msg in st.session_state.messages[-6:]:
+        if msg["role"] in ("user", "assistant"):
+            history_msgs.append({"role": msg["role"], "content": msg["content"]})
+
+    messages = [
+        {"role": "system", "content": "You are a precise document-analysis assistant."},
+        *history_msgs,
+        {"role": "user", "content": prompt},
+    ]
+    response = client.chat.completions.create(
+        model=model,
+        messages=messages,
+        temperature=0.2,
+        max_tokens=1024,
+    )
+    return response.choices[0].message.content.strip()
+
+
+# ─────────────────────────────────────────────
+#  Sidebar
+# ─────────────────────────────────────────────
 with st.sidebar:
     st.header("Controls")
-    if st.button("🗑️ Clear Chat History", use_container_width=True):
-        st.session_state.messages.clear()
-        if session_id in st.session_state.store:
-            st.session_state.store[session_id].clear()
-        st.rerun()
-    if st.session_state.vectorstore:
-        st.caption("📊 Using Pinecone index: chatwithpdf-1536")
 
-# ── PDF Upload ───────────────────────────────────────────────────────────
+    chat_model = st.selectbox(
+        "Chat model",
+        ["gpt-4o-mini", "gpt-4o", "gpt-4-turbo", "gpt-3.5-turbo"],
+        index=0,
+    )
+    embed_model = st.selectbox(
+        "Embedding model",
+        ["text-embedding-3-small", "text-embedding-3-large", "text-embedding-ada-002"],
+        index=0,
+    )
+    top_k      = st.slider("Top-k chunks to retrieve", 1, 10, 5)
+    chunk_size = st.slider("Chunk size (words)", 200, 1500, 800, step=50)
+    overlap    = st.slider("Chunk overlap (words)", 0, 300, 150, step=25)
+
+    st.markdown("---")
+
+    if st.button("🗑️ Clear Chat History", use_container_width=True):
+        st.session_state.messages = []
+        st.rerun()
+
+    if st.button("🗑️ Clear Knowledge Base", use_container_width=True):
+        st.session_state.chunks     = []
+        st.session_state.embeddings = []
+        st.session_state.processed  = {}
+        st.session_state.messages   = []
+        st.rerun()
+
+    if st.session_state.processed:
+        st.markdown("---")
+        st.caption("📊 Loaded documents:")
+        for fname, cnt in st.session_state.processed.items():
+            st.caption(f"• {fname} ({cnt} chunks)")
+
+# ─────────────────────────────────────────────
+#  Session ID
+# ─────────────────────────────────────────────
+session_id = st.text_input(
+    "Session ID (for conversation memory)",
+    value="default_session",
+)
+
+# ─────────────────────────────────────────────
+#  PDF Upload  (st.status like reference)
+# ─────────────────────────────────────────────
 uploaded_files = st.file_uploader(
     "Upload PDF(s)",
     type="pdf",
     accept_multiple_files=True,
-    help="Files will be added to your Pinecone index 'chatwithpdf-1536'",
+    help="Files will be chunked and embedded into the in-memory knowledge base.",
 )
 
-INDEX_NAME = "chatwithpdf-1536"
-
 if uploaded_files:
-    with st.status("Processing PDFs and upserting to Pinecone...", expanded=True) as status:
-        new_documents = []
+    new_files = [f for f in uploaded_files if f.name not in st.session_state.processed]
 
-        for file in uploaded_files:
-            temp_path = f"./temp_{file.name}"
-            with open(temp_path, "wb") as f:
-                f.write(file.getvalue())
-            try:
-                loader = PyPDFLoader(temp_path)
-                docs = loader.load()
-                new_documents.extend(docs)
-                status.write(f"✅ Loaded: {file.name} ({len(docs)} pages)")
-            except Exception as e:
-                status.error(f"Failed {file.name}: {e}")
-            finally:
-                if os.path.exists(temp_path):
-                    os.remove(temp_path)
+    if new_files:
+        with st.status("Processing PDFs...", expanded=True) as status:
+            for file in new_files:
+                file_bytes = file.read()
 
-        if new_documents:
-            status.write("Splitting into chunks...")
-            text_splitter = RecursiveCharacterTextSplitter(
-                chunk_size=1000,
-                chunk_overlap=200,
-                separators=["\n\n", "\n", ". ", " ", ""],
-            )
-            splits = text_splitter.split_documents(new_documents)
+                status.write(f"Extracting text from {file.name}…")
+                pages = extract_text_from_pdf(file_bytes)
+                if not pages:
+                    status.write(f"❌ No extractable text in {file.name} (scanned/image PDF?)")
+                    continue
 
-            status.write("Upserting to Pinecone index...")
-            if st.session_state.vectorstore is None:
-                st.session_state.vectorstore = PineconeVectorStore.from_documents(
-                    documents=splits,
-                    embedding=embeddings,
-                    index_name=INDEX_NAME,
-                )
-            else:
-                st.session_state.vectorstore.add_documents(splits)
+                status.write(f"Chunking {file.name}…")
+                chunks = chunk_text(pages, chunk_size=chunk_size, overlap=overlap)
+                for c in chunks:
+                    c["filename"] = file.name
+
+                status.write(f"Embedding {file.name}…")
+                texts      = [c["text"] for c in chunks]
+                embeddings = embed_texts(texts, model=embed_model)
+
+                st.session_state.chunks.extend(chunks)
+                st.session_state.embeddings.extend(embeddings)
+                st.session_state.processed[file.name] = len(chunks)
+
+                status.write(f"✅ {file.name} — {len(chunks)} chunks added.")
 
             status.update(
-                label=f"✅ Upserted {len(splits)} chunks to Pinecone!",
+                label=f"✅ Done! {len(new_files)} file(s) processed.",
                 state="complete",
             )
-        else:
-            status.update(label="No new documents to process", state="complete")
+    else:
+        st.info("All uploaded files are already in the knowledge base.")
 
-# ── Connect to existing Pinecone index ──────────────────────────────────
-if st.session_state.vectorstore is None:
-    with st.spinner("Connecting to existing Pinecone index..."):
-        try:
-            st.session_state.vectorstore = PineconeVectorStore.from_existing_index(
-                index_name=INDEX_NAME,
-                embedding=embeddings,
-            )
-            st.success("Connected to Pinecone index", icon="✅")
-        except Exception as e:
-            st.error(f"Could not connect to Pinecone index: {str(e)}")
-            st.stop()
-
-# ── Build RAG chain ──────────────────────────────────────────────────────
-# NOTE: MessagesPlaceholder(variable_name="chat_history") is mandatory here.
-# Using a plain ("role", "{chat_history}") tuple causes the variable to resolve
-# to None under langchain-core >= 0.3 + pydantic v2, crashing
-# create_stuff_documents_chain with a NoneType TypeError.
-
-@st.cache_resource(show_spinner="Building RAG chain...")
-def build_rag_chain(_vectorstore):
-    retriever = _vectorstore.as_retriever(search_kwargs={"k": 6})
-
-    contextualize_q_prompt = ChatPromptTemplate.from_messages([
-        (
-            "system",
-            (
-                "Given a chat history and the latest user question, "
-                "formulate a standalone question that can be understood "
-                "without the chat history. Do NOT answer it."
-            ),
-        ),
-        MessagesPlaceholder(variable_name="chat_history"),
-        ("human", "{input}"),
-    ])
-
-    history_aware_retriever = create_history_aware_retriever(
-        llm, retriever, contextualize_q_prompt
-    )
-
-    system_prompt = (
-        "You are a helpful assistant answering questions based ONLY on the provided context.\n"
-        "Summarize and explain the answer based on the context provided.\n"
-        "If the context is partial, answer as best you can, but indicate if something is missing.\n\n"
-        "Context:\n{context}"
-    )
-
-    qa_prompt = ChatPromptTemplate.from_messages([
-        ("system", system_prompt),
-        MessagesPlaceholder(variable_name="chat_history"),
-        ("human", "{input}"),
-    ])
-
-    question_answer_chain = create_stuff_documents_chain(llm, qa_prompt)
-    rag_chain = create_retrieval_chain(history_aware_retriever, question_answer_chain)
-    return rag_chain
-
-
-def get_session_history(session: str) -> BaseChatMessageHistory:
-    if session not in st.session_state.store:
-        st.session_state.store[session] = ChatMessageHistory()
-    return st.session_state.store[session]
-
-
-conversational_rag_chain = None
-
-if st.session_state.vectorstore is not None:
-    try:
-        rag_chain = build_rag_chain(st.session_state.vectorstore)
-        conversational_rag_chain = RunnableWithMessageHistory(
-            rag_chain,
-            get_session_history,
-            input_messages_key="input",
-            history_messages_key="chat_history",
-            output_messages_key="answer",
-        )
-    except Exception as e:
-        st.error(f"Failed to build RAG chain: {str(e)}")
-        st.stop()
-
-# ── Chat interface ───────────────────────────────────────────────────────
-if conversational_rag_chain is None:
-    st.info("👆 Upload at least one PDF to start chatting (or wait while connecting to Pinecone).")
+# ─────────────────────────────────────────────
+#  Chat interface  (st.chat_message + st.chat_input)
+# ─────────────────────────────────────────────
+if not st.session_state.chunks:
+    st.info("👆 Upload at least one PDF to start chatting.")
 else:
+    # Render existing conversation
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+            if msg.get("sources"):
+                with st.expander("📚 Retrieved passages"):
+                    for i, src in enumerate(msg["sources"], 1):
+                        st.markdown(
+                            f"**Source {i}** (`{src.get('filename', 'unknown')}` — Page {src['page']})\n\n"
+                            f"{src['text'][:600]}{'…' if len(src['text']) > 600 else ''}"
+                        )
 
+    # Chat input
     if prompt := st.chat_input("Ask anything about the uploaded PDFs..."):
         st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
 
         with st.chat_message("assistant"):
-            def stream_response():
-                full_response = ""
-                context_docs = []
+            with st.spinner("Thinking…"):
+                context_chunks = retrieve(prompt, top_k=top_k)
+                answer         = generate_answer(prompt, context_chunks, model=chat_model)
+            st.markdown(answer)
+            if context_chunks:
+                with st.expander("📚 Retrieved passages"):
+                    for i, src in enumerate(context_chunks, 1):
+                        st.markdown(
+                            f"**Source {i}** (`{src.get('filename', 'unknown')}` — Page {src['page']})\n\n"
+                            f"{src['text'][:600]}{'…' if len(src['text']) > 600 else ''}"
+                        )
 
-                for chunk in conversational_rag_chain.stream(
-                    {"input": prompt},
-                    config={"configurable": {"session_id": session_id}},
-                ):
-                    if "context" in chunk and chunk["context"]:
-                        context_docs = chunk["context"]
-                    if "answer" in chunk and chunk["answer"]:
-                        full_response += chunk["answer"]
-                        yield chunk["answer"]
+        st.session_state.messages.append({
+            "role":    "assistant",
+            "content": answer,
+            "sources": context_chunks,
+        })
 
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": full_response}
-                )
-                st.session_state["last_context"] = context_docs
-
-            try:
-                st.write_stream(stream_response())
-
-                if st.session_state.get("last_context"):
-                    with st.expander("📚 Retrieved passages"):
-                        for i, doc in enumerate(st.session_state["last_context"], 1):
-                            source = doc.metadata.get("source", "Unknown")
-                            st.markdown(
-                                f"**Source {i}** (`{source}`)\n\n{doc.page_content[:600]}..."
-                            )
-            except Exception as e:
-                st.error(f"Error during generation: {str(e)}")
-
-st.caption("Built with LangChain + OpenAI + Pinecone • Index: chatwithpdf-1536")
+st.caption("Built with OpenAI Embeddings + Cosine Similarity RAG")
